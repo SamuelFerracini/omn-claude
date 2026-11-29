@@ -1,7 +1,7 @@
 import test from 'node:test'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { register, handleStatus, petIdOf, sessionPetId, identityFilesOf, firstKeyOf, sshHelpOf, __state, tickRevive, tickGleam, tickArrive, beginWake, gleamSpots, resetPortraitState, postSession, refresh, releaseConfirm, nameCommand, pipStates, pipRow, expPct, groundOf, floorAt, bodyMask, measure, liftPet, hop } from './register.js'
+import { register, handleStatus, petIdOf, sessionPetId, identityFilesOf, firstKeyOf, sshHelpOf, __state, tickRevive, tickGleam, tickArrive, beginWake, gleamSpots, resetPortraitState, postSession, refresh, releaseConfirm, nameCommand, pipStates, pipRow, expPct, groundOf, floorAt, bodyMask, measure, liftPet, hop, petGround } from './register.js'
 
 function fake() {
   const data = new Map()
@@ -806,6 +806,47 @@ test('a frame with no ground band lifts everything that is not sky', () => {
   assert.deepEqual(at(buf, 7, 17), SKY)
   assert.deepEqual(at(buf, 7, 10), FUR)
   assert.deepEqual(at(buf, 7, 15), FUR)
+})
+
+// A pet that bobs by one row, like the crab: low, its legs cover most of the
+// band's top row (row 15), so that frame alone reads the ground line at 16;
+// high, the legs are on row 14 and row 15 is plain ground.
+const LEGS = [3, 5, 6, 7, 8, 9, 10, 12]
+function legPet(up) {
+  const buf = frame()
+  for (let y = 9; y <= 14; y++) for (let x = 4; x <= 11; x++) put(buf, x, y - up, FUR)
+  for (const x of LEGS) put(buf, x, 15 - up, PAW)
+  return buf
+}
+
+test('the ground band is the same on every frame of a pet whose legs bob onto it', () => {
+  const low = legPet(0)
+  const high = legPet(1)
+  assert.equal(floorAt(low), 16, 'the low frame alone hides the band top row')
+  assert.equal(floorAt(high), 15)
+  const b64 = (u) => Buffer.from(u).toString('base64')
+  const p = { frames: [b64(low), b64(low), b64(high), b64(high)], status: 'awake' }
+  assert.deepEqual(petGround(p), { floor: 15, c: DIRT, band: true, bg: SKY })
+  resetPortraitState()
+  __state({ portrait: p, hour: 11, day: 3, rand: () => 0.99, gagsOn: true, failRun: 0, bite: null, idleHop: 0, tick: 1 })
+  const drawn = p.frames.map((f) => {
+    const rgba = Buffer.from(rgbaOf(f), 'base64')
+    const out = new Uint8Array(16 * 18 * 3)
+    for (let i = 0; i < 16 * 18; i++) out.set(rgba.subarray(i * 4, i * 4 + 3), i * 3)
+    return out
+  })
+  // Both heights are drawn at the low one, the legs on the band in front of
+  // the ground and the ground between them, on every frame.
+  for (const [i, buf] of drawn.entries()) {
+    for (let x = 0; x < 16; x++) {
+      assert.deepEqual(at(buf, x, 15), LEGS.includes(x) ? PAW : DIRT, `frame ${i} pixel ${x},15`)
+      assert.deepEqual(at(buf, x, 16), DIRT, `frame ${i} pixel ${x},16`)
+      assert.deepEqual(at(buf, x, 14), x >= 4 && x <= 11 ? FUR : SKY, `frame ${i} pixel ${x},14`)
+    }
+  }
+  assert.deepEqual([...drawn[2]], [...drawn[0]], 'the high frame draws as the low one')
+  resetPortraitState()
+  __state({ portrait: null, rand: null, tick: 0 })
 })
 
 // ---- Pet gags ----
@@ -1879,7 +1920,7 @@ const shownRgb = (frame) => {
 
 test('steady: the seam nudge is the same on every frame of an animated pet', () => {
   const raws = bobPet.map((f) => Uint8Array.from(Buffer.from(f, 'base64')))
-  assert.deepEqual(raws.map(petTop), [6, 6, 5, 5, 6], 'the frames bob by one pixel')
+  assert.deepEqual(raws.map((r) => petTop(r)), [6, 6, 5, 5, 6], 'the frames bob by one pixel')
   gagSetup({ frames: bobPet })
   const tops = bobPet.map((f) => petTop(shownRgb(f)))
   assert.equal(new Set(tops).size, 1, 'one height on every frame: ' + tops)

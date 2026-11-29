@@ -2,7 +2,7 @@
 // The signature is ssh-keygen -Y sign -n omn over the same bytes as proto.Canonical.
 
 const SERVER = 'https://omn.sh'
-const VERSION = '0.4.44'
+const VERSION = '0.4.45'
 const VERSION_URL = 'https://raw.githubusercontent.com/SamuelFerracini/omn-claude/main/plugin/claude/.claude-plugin/plugin.json'
 const PANE = 'omn'
 const wideBandColumns = 60
@@ -906,7 +906,7 @@ export function pipRow(v, pulse) {
 }
 
 export { expPct }
-export { groundOf, floorAt, bodyMask, measure, liftPet, hop, petTop, seamScore }
+export { groundOf, floorAt, bodyMask, measure, liftPet, hop, petTop, seamScore, petGround }
 
 function compact(n) {
   if (n >= 1000000000) return unit(n, 1000000000, 'B')
@@ -1241,18 +1241,20 @@ function stepBits() {
 
 function present(b64) {
   const idle = decodeB64(b64)
-  const m = measure(idle)
+  // One ground for every frame of the pet, so the band never moves between them.
+  const g = groundFor(b64, idle)
+  const m = measure(idle, g)
   const shown = portrait && portrait.chomp && bite && bitePose(bite, m).open ? decodeB64(portrait.chomp) : idle
   const pose = bite ? bitePose(bite, m) : null
   const hasChomp = !!(pose && pose.open && portrait && portrait.chomp)
   const buf = new Uint8Array(shown)
-  if (pose && pose.lift) liftPet(buf, pose.lift)
+  if (pose && pose.lift) liftPet(buf, pose.lift, g)
   if (pose && pose.open && !hasChomp) dropMouth(buf, m, pose.lift)
   let lift = pose && pose.lift ? pose.lift : 0
   // Whatever lifts the body after the bite pose moves the food's spot with it.
   let tokenLift = 0
   if (liftNow()) {
-    hop(buf)
+    hop(buf, g)
     lift += 2
     tokenLift += 2
   }
@@ -1262,7 +1264,7 @@ function present(b64) {
   const key = hasChomp ? portrait.chomp : b64
   const steady = steadyLift(key, buf)
   if (steady) {
-    liftPet(buf, steady)
+    liftPet(buf, steady, g)
     tokenLift += steady
   }
   paintGags(buf, m, lift, key)
@@ -1274,7 +1276,7 @@ function present(b64) {
   paintSleep(buf)
   if (reviveLeft > 0) reviveFx(buf)
   if (gleamLeft > 0) gleamFx(buf)
-  if (arriveLeft > 0) arriveFx(buf)
+  if (arriveLeft > 0) arriveFx(buf, g)
   return buf
 }
 
@@ -1324,16 +1326,16 @@ const crackSpots = [
   [1, 3],
 ]
 
-function arriveFx(buf) {
+function arriveFx(buf, g) {
   const [phase, t] = arriveStep()
   const bg = rgb(buf, 0)
   if (phase === 'leave') {
-    liftPet(buf, t * 2)
+    liftPet(buf, t * 2, g)
     fade(buf, bg, Math.min(4, Math.ceil(t / 2)))
     return
   }
   if (phase === 'drop') {
-    liftPet(buf, dropLift[t])
+    liftPet(buf, dropLift[t], g)
     return
   }
   if (phase === 'wobble') {
@@ -1557,10 +1559,11 @@ function seamSplit(buf) {
 }
 
 // How much sharp color change sits on a cell seam (split) and inside a cell (joined).
-function seamScore(buf) {
+// g is the ground to read the frame with (the pet's, or this frame's own).
+function seamScore(buf, g = groundOf(buf)) {
   const bg = bgOf(buf)
-  const floor = floorAt(buf)
-  const mask = bodyMask(buf, floor, bg)
+  const floor = g.floor
+  const mask = bodyMask(buf, floor, bg, g.c)
   let split = 0
   let joined = 0
   for (let y = 0; y < 17; y++) {
@@ -1613,18 +1616,19 @@ function steadyOf(p) {
   }
   if (!raws.length) return out
   const ref = raws[0][1]
+  const g = petGround(p)
   // A gleam sparkle stays put while the body bobs: it is no clue to the height.
   const skip = new Set(sparkSpots(p).map((s) => s.id))
   // Each height, in rows below the first frame: its frames, seam scores and top.
   const heights = new Map()
   const downs = raws.map(([, raw]) => {
-    const d = bobOf(ref, raw, skip)
+    const d = bobOf(ref, raw, skip, g.floor)
     const h = heights.get(d) || { d, n: 0, split: 0, joined: 0, top: 18 }
-    const s = seamScore(raw)
+    const s = seamScore(raw, g)
     h.n++
     h.split += s.split
     h.joined += s.joined
-    const t = petTop(raw)
+    const t = petTop(raw, g)
     if (t >= 0) h.top = Math.min(h.top, t)
     heights.set(d, h)
     return d
@@ -1641,17 +1645,83 @@ function steadyOf(p) {
   if (typeof p.chomp === 'string' && !out.has(p.chomp)) {
     try {
       const raw = decodeB64(p.chomp)
-      if (raw.length >= 16 * 18 * 3) out.set(p.chomp, bobOf(ref, raw, skip) - target)
+      if (raw.length >= 16 * 18 * 3) out.set(p.chomp, bobOf(ref, raw, skip, g.floor) - target)
     } catch (err) {}
   }
   return out
 }
 
+// The pet's ground, the same on all its frames (and the chomp frame): the
+// ground color most of them show, and the highest ground line any of them
+// shows with it. groundOf reads each frame alone, and a frame whose feet cover
+// the band's top row reads the line one row lower than the next frame of the
+// same bob, so the lifted feet would be drawn as body in one frame and as
+// ground in the next. band is true when some frame has body on the band: the
+// pet stands in front of the ground on every frame, so a frame lowered by the
+// steady lift keeps the feet another frame draws there. bg is the backdrop
+// most frames show: a hop lifts a tall pet over the top rows, and bgOf on
+// that hopped frame would read a body color as the backdrop. Found once per
+// pet. { floor, c, band, bg }, or null with no frame to read.
+const groundCache = new WeakMap()
+function petGround(p) {
+  if (!p || !p.frames || !p.frames.length) return null
+  if (groundCache.has(p)) return groundCache.get(p)
+  const raws = []
+  for (const f of typeof p.chomp === 'string' ? [...p.frames, p.chomp] : p.frames) {
+    try {
+      const raw = decodeB64(f)
+      if (raw.length >= 16 * 18 * 3) raws.push(raw)
+    } catch (err) {}
+  }
+  let out = null
+  if (raws.length) {
+    const tally = new Map()
+    for (const raw of raws) {
+      const g = groundOf(raw)
+      if (!g.c) continue
+      const k = rgb(g.c, 0)
+      const t = tally.get(k) || { n: 0, floor: 18, c: g.c }
+      t.n++
+      t.floor = Math.min(t.floor, g.floor)
+      tally.set(k, t)
+    }
+    let best = null
+    for (const t of tally.values()) if (!best || t.n > best.n) best = t
+    const floor = best ? best.floor : 18
+    const c = best ? best.c : null
+    const bgs = new Map()
+    for (const raw of raws) {
+      const b = bgOf(raw)
+      const t = bgs.get(rgb(b, 0)) || { n: 0, b }
+      t.n++
+      bgs.set(rgb(b, 0), t)
+    }
+    let bg = null
+    for (const t of bgs.values()) if (!bg || t.n > bg.n) bg = t
+    const band = floor < 18 && raws.some((raw) => bodyMask(raw, floor, bgOf(raw), c).subarray(floor * 16).some((v) => v))
+    out = { floor, c, band, bg: bg.b }
+  }
+  groundCache.set(p, out)
+  return out
+}
+
+// The ground to draw a frame with: its pet's (any portrait steadyLift knows),
+// or for a frame of no known pet, the frame's own (buf as drawn so far).
+function groundFor(b64, buf) {
+  for (const p of [portrait, wakeFrom, evolveFrom, reviveFrom, reviveTo, arriveFrom, arriveTo]) {
+    const lifts = steadyOf(p)
+    if (lifts && lifts.has(b64)) {
+      const g = petGround(p)
+      if (g) return g
+    }
+  }
+  return groundOf(buf)
+}
+
 // How many rows lower raw stands than ref (negative: higher), up to 2, by
 // the closest match above the ground line. Ties go to the smaller move.
 // Pixels in skip (indexes) are left out on both sides.
-function bobOf(ref, raw, skip = null) {
-  const floor = floorAt(ref)
+function bobOf(ref, raw, skip = null, floor = floorAt(ref)) {
   let best = 0
   let cost = Infinity
   for (const dy of [0, 1, -1, 2, -2]) {
@@ -1688,7 +1758,8 @@ const stayPut = new Set([
 // not bg or a scene effect. In the ground band, only pixels that are not
 // ground, bg, or a scene effect and that touch the pet (8 neighbours), so feet
 // drawn on the ground move with the body and ground texture stays put.
-function bodyMask(raw, floor, bg) {
+// ground is the band's color; left out, it is read from raw.
+function bodyMask(raw, floor, bg, ground) {
   const mask = new Uint8Array(18 * 16)
   const pet = (i) => !samePx(raw, i, bg) && !stayPut.has(rgb(raw, i))
   const queue = []
@@ -1700,7 +1771,7 @@ function bodyMask(raw, floor, bg) {
     }
   }
   if (floor >= 18) return mask
-  const ground = groundOf(raw).c
+  if (ground === undefined) ground = groundOf(raw).c
   while (queue.length) {
     const id = queue.pop()
     const y = Math.floor(id / 16)
@@ -1721,10 +1792,10 @@ function bodyMask(raw, floor, bg) {
   return mask
 }
 
-function measure(raw) {
+function measure(raw, g = groundOf(raw)) {
   const bg = bgOf(raw)
-  const floor = floorAt(raw)
-  const mask = bodyMask(raw, floor, bg)
+  const floor = g.floor
+  const mask = bodyMask(raw, floor, bg, g.c)
   let top = 18
   let foot = 0
   let minX = 16
@@ -1776,11 +1847,12 @@ function mouthAt(raw, alt, top, foot, floor) {
   return mouth
 }
 
-function liftPet(buf, lift) {
+// g is the ground to use: the pet's (groundFor), or the frame's own.
+function liftPet(buf, lift, g = groundOf(buf)) {
   const copy = buf.slice()
-  const bg = bgOf(copy)
-  const { floor, c: ground } = groundOf(copy)
-  const mask = bodyMask(copy, floor, bg)
+  const bg = g.bg || bgOf(copy)
+  const { floor, c: ground } = g
+  const mask = bodyMask(copy, floor, bg, ground)
   // Clear the pet: ground color where it stood in the ground band, bg above.
   for (let y = 0; y < 18; y++) {
     const fill = y >= floor && ground ? ground : bg
@@ -1795,8 +1867,9 @@ function liftPet(buf, lift) {
   }
   // A pet with feet on the band stands in front of the ground, so a lowered
   // body stays joined to its feet. Otherwise the ground stays in front and
-  // body rows lowered into the band are hidden.
-  const onBand = mask.subarray(floor * 16).some((v) => v)
+  // body rows lowered into the band are hidden. A pet whose feet are on the
+  // band in any frame (g.band) stands in front on all of them.
+  const onBand = !!g.band || mask.subarray(floor * 16).some((v) => v)
   for (let y = 0; y < 18; y++) {
     const src = y + lift
     if (src < 0 || src >= 18) continue
@@ -1877,15 +1950,15 @@ function paint(buf, x, y, rgb) {
   buf[i + 2] = rgb[2]
 }
 
-function hop(buf) {
+function hop(buf, g = groundOf(buf)) {
   // Two rows, one terminal cell. A one-row hop splits the half-blocks.
-  liftPet(buf, 2)
+  liftPet(buf, 2, g)
 }
 
-function petTop(buf) {
+function petTop(buf, g = groundOf(buf)) {
   const bg = bgOf(buf)
-  const floor = floorAt(buf)
-  const mask = bodyMask(buf, floor, bg)
+  const floor = g.floor
+  const mask = bodyMask(buf, floor, bg, g.c)
   for (let y = 0; y < 18; y++) {
     for (let x = 0; x < 16; x++) if (mask[y * 16 + x]) return y
   }
